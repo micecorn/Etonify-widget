@@ -1,0 +1,491 @@
+diff --git a/android/app/src/main/AndroidManifest.xml b/android/app/src/main/AndroidManifest.xml
+index 42aa825..6af76b4 100644
+--- a/android/app/src/main/AndroidManifest.xml
++++ b/android/app/src/main/AndroidManifest.xml
+@@ -101,6 +101,25 @@
+             android:name="flutterEmbedding"
+             android:value="2" />
+ 
++        <activity
++            android:name=".EtonifyWidgetToggleActivity"
++            android:exported="false"
++            android:excludeFromRecents="true"
++            android:noHistory="true"
++            android:taskAffinity=""
++            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
++        <receiver
++            android:name=".EtonifyWidgetProvider"
++            android:exported="false"
++            android:label="Etonify">
++            <intent-filter>
++                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
++            </intent-filter>
++            <meta-data
++                android:name="android.appwidget.provider"
++                android:resource="@xml/etonify_widget_info" />
++        </receiver>
++
+         <provider
+             android:name="androidx.core.content.FileProvider"
+             android:authorities="${applicationId}.fileprovider"
+diff --git a/android/app/src/main/kotlin/com/etonify/meow_client/EtonifyToggle.kt b/android/app/src/main/kotlin/com/etonify/meow_client/EtonifyToggle.kt
+new file mode 100644
+index 0000000..10c71f8
+--- /dev/null
++++ b/android/app/src/main/kotlin/com/etonify/meow_client/EtonifyToggle.kt
+@@ -0,0 +1,124 @@
++package com.etonify.meow_client
++
++import android.content.Context
++import android.content.Intent
++import android.net.VpnService
++import android.os.Handler
++import android.os.Looper
++import android.widget.Toast
++import com.etonify.meow_client.singbox.MeowBoxService
++import com.etonify.meow_client.singbox.MeowProbeService
++import com.etonify.meow_client.singbox.MeowProxyService
++import com.etonify.meow_client.singbox.MeowVpnService
++import com.etonify.meow_client.singbox.RuntimeServiceModeResolver
++import com.etonify.meow_client.singbox.SingboxController
++
++/**
++ * Shared start/stop logic for the home-screen widget.
++ *
++ * Mirrors MeowQuickSettingsTileService.onClick(): a tap stops the runtime
++ * when it is active (or still starting), otherwise it starts the configured
++ * VPN/proxy runtime, asking for the VPN consent first when needed. The app
++ * UI is only opened when there is nothing to start (no config / no inbound).
++ */
++object EtonifyToggle {
++
++    fun toggle(context: Context) {
++        val app = context.applicationContext
++        val activeMode = SingboxController.confirmedRuntimeMode() ?: MeowBoxService.pendingRuntimeMode()
++        if (activeMode == RuntimeServiceModeResolver.PROBE) {
++            openApp(app)
++            return
++        }
++        val startQueued = MeowQuickSettingsTileService.queuedStart
++            ?.let(SingboxController::isStartTokenCurrent) == true
++        if (activeMode != null || startQueued) {
++            stopRuntime(app)
++            MeowQuickSettingsTileService.requestRefresh(app)
++            return
++        }
++
++        val hasConfig = runCatching {
++            MeowApplication.configFile.exists() && MeowApplication.configFile.readText().isNotBlank()
++        }.getOrDefault(false)
++        if (!hasConfig) {
++            Toast.makeText(app, "No VPN config yet", Toast.LENGTH_SHORT).show()
++            openApp(app)
++            return
++        }
++
++        val targetMode = MeowQuickSettingsTileService.configuredMode()
++        if (targetMode == null) {
++            Toast.makeText(app, "No VPN or proxy inbound enabled", Toast.LENGTH_SHORT).show()
++            openApp(app)
++            return
++        }
++        if (targetMode == RuntimeServiceModeResolver.VPN) {
++            val vpnPrepareIntent = VpnService.prepare(app)
++            if (vpnPrepareIntent != null) {
++                val token = SingboxController.nextStartToken("widget_permission")
++                app.startActivity(
++                    Intent(app, QuickTileVpnPermissionActivity::class.java)
++                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++                        .putExtra(QuickTileVpnPermissionActivity.START_TOKEN, token),
++                )
++                return
++            }
++        }
++
++        startRuntime(app, targetMode)
++    }
++
++    private fun stopRuntime(context: Context) {
++        val stopToken = SingboxController.recordExternalStop("widget_stop")
++        MeowBoxService.requestStopAll("widget_stop")
++        Handler(Looper.getMainLooper()).postDelayed({
++            SingboxController.runIfStoppedForStartToken(stopToken) {
++                context.stopService(Intent(context, MeowVpnService::class.java))
++                context.stopService(Intent(context, MeowProxyService::class.java))
++                context.stopService(Intent(context, MeowProbeService::class.java))
++                MeowApplication.clearServiceState()
++                MeowApplication.clearRuntimeIntent()
++                MeowQuickSettingsTileService.requestRefresh(context)
++            }
++        }, 1_200L)
++    }
++
++    private fun startRuntime(context: Context, targetMode: String) {
++        val runningMode = SingboxController.serviceMode
++        if (SingboxController.running && runningMode != targetMode) {
++            context.startService(
++                Intent(context, serviceClass(runningMode)).setAction(MeowBoxService.ACTION_STOP),
++            )
++            SingboxController.awaitStopped { stopped ->
++                if (stopped) {
++                    MeowQuickSettingsTileService.enqueueStart(context, targetMode)
++                } else {
++                    SingboxController.log(
++                        "error",
++                        "widget mode switch aborted: $runningMode stop timed out",
++                    )
++                    MeowQuickSettingsTileService.requestRefresh(context)
++                }
++            }
++            return
++        }
++        MeowQuickSettingsTileService.enqueueStart(context, targetMode)
++    }
++
++    private fun serviceClass(mode: String): Class<out android.app.Service> =
++        when (mode) {
++            RuntimeServiceModeResolver.PROXY -> MeowProxyService::class.java
++            RuntimeServiceModeResolver.PROBE -> MeowProbeService::class.java
++            else -> MeowVpnService::class.java
++        }
++
++    private fun openApp(context: Context) {
++        val intent = context.packageManager.getLaunchIntentForPackage(context.packageName)
++            ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
++            ?: Intent(context, MainActivity::class.java).addFlags(
++                Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP,
++            )
++        context.startActivity(intent)
++    }
++}
+diff --git a/android/app/src/main/kotlin/com/etonify/meow_client/EtonifyWidgetProvider.kt b/android/app/src/main/kotlin/com/etonify/meow_client/EtonifyWidgetProvider.kt
+new file mode 100644
+index 0000000..2cf4225
+--- /dev/null
++++ b/android/app/src/main/kotlin/com/etonify/meow_client/EtonifyWidgetProvider.kt
+@@ -0,0 +1,146 @@
++package com.etonify.meow_client
++
++import android.app.PendingIntent
++import android.appwidget.AppWidgetManager
++import android.appwidget.AppWidgetProvider
++import android.content.ComponentName
++import android.content.Context
++import android.content.Intent
++import android.widget.RemoteViews
++import com.etonify.meow_client.singbox.MeowBoxService
++import com.etonify.meow_client.singbox.NetworkServerProfile
++import com.etonify.meow_client.singbox.RuntimeServiceModeResolver
++import com.etonify.meow_client.singbox.SingboxController
++import org.json.JSONObject
++
++/**
++ * Home-screen widget mirroring the Quick Settings tile: same icon, the
++ * selected server name (or "Etonify"), and the On/Off/Starting subtitle.
++ * A tap toggles the VPN/proxy runtime via [EtonifyWidgetToggleActivity].
++ */
++class EtonifyWidgetProvider : AppWidgetProvider() {
++
++    override fun onUpdate(
++        context: Context,
++        appWidgetManager: AppWidgetManager,
++        appWidgetIds: IntArray,
++    ) {
++        val views = buildRemoteViews(context)
++        for (appWidgetId in appWidgetIds) {
++            appWidgetManager.updateAppWidget(appWidgetId, views)
++        }
++    }
++
++    companion object {
++        private const val QUICK_TILE_LABEL_FILE = "quick_tile_label.txt"
++        private const val TILE_LABEL = "Etonify"
++        private const val MAX_LABEL_LENGTH = 18
++
++        fun updateAll(context: Context) {
++            runCatching {
++                val appContext = context.applicationContext
++                val manager = AppWidgetManager.getInstance(appContext)
++                val component = ComponentName(appContext, EtonifyWidgetProvider::class.java)
++                val views = buildRemoteViews(appContext)
++                for (appWidgetId in manager.getAppWidgetIds(component)) {
++                    manager.updateAppWidget(appWidgetId, views)
++                }
++            }
++        }
++
++        private fun buildRemoteViews(context: Context): RemoteViews {
++            val mode = SingboxController.confirmedRuntimeMode()
++            val active = mode == RuntimeServiceModeResolver.VPN ||
++                mode == RuntimeServiceModeResolver.PROXY
++            val pending = MeowBoxService.pendingRuntimeMode()
++            val starting = !active && (pending == RuntimeServiceModeResolver.VPN ||
++                pending == RuntimeServiceModeResolver.PROXY)
++
++            val label = when {
++                starting -> context.getString(R.string.quick_tile_starting)
++                active -> formatActiveLabel(readActiveTileLabel(context)) ?: TILE_LABEL
++                else -> TILE_LABEL
++            }
++            val subtitle = context.getString(
++                if (active) R.string.quick_tile_on else R.string.quick_tile_off,
++            )
++
++            val views = RemoteViews(context.packageName, R.layout.widget_etonify)
++            views.setImageViewResource(
++                R.id.widget_icon,
++                if (active) R.drawable.ic_meow_status_on else R.drawable.ic_meow_status_off,
++            )
++            views.setTextViewText(R.id.widget_label, label)
++            views.setTextViewText(R.id.widget_state, subtitle)
++            views.setInt(
++                R.id.widget_label,
++                "setTextColor",
++                if (active) 0xFF174EA6.toInt() else 0xFF3C4043.toInt(),
++            )
++            views.setInt(
++                R.id.widget_state,
++                "setTextColor",
++                if (active) 0xFF1A73E8.toInt() else 0xFF80868B.toInt(),
++            )
++            val toggleIntent = Intent(context, EtonifyWidgetToggleActivity::class.java)
++            val pendingIntent = PendingIntent.getActivity(
++                context,
++                0,
++                toggleIntent,
++                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
++            )
++            views.setOnClickPendingIntent(R.id.widget_root, pendingIntent)
++            return views
++        }
++
++        private fun formatActiveLabel(label: String?): String? {
++            val normalized = label?.trim().orEmpty()
++            if (normalized.isEmpty()) {
++                return null
++            }
++            return if (normalized.length <= MAX_LABEL_LENGTH) {
++                normalized
++            } else {
++                normalized.take(MAX_LABEL_LENGTH - 1).trimEnd() + "…"
++            }
++        }
++
++        private fun readActiveTileLabel(context: Context): String? {
++            SingboxController.networkTileLabel()?.let { return it }
++            val persistedLabel = runCatching {
++                val value = context.openFileInput(QUICK_TILE_LABEL_FILE)
++                    .bufferedReader().use { it.readText() }
++                value.trim().ifEmpty { null }
++            }.getOrNull()
++            if (persistedLabel != null) {
++                return persistedLabel
++            }
++
++            val rawConfig = runCatching { MeowApplication.configFile.readText() }.getOrNull()
++                ?: return null
++            return runCatching {
++                val root = JSONObject(rawConfig)
++                val outbounds = root.optJSONArray("outbounds") ?: return@runCatching null
++                for (index in 0 until outbounds.length()) {
++                    val outbound = outbounds.optJSONObject(index) ?: continue
++                    if (outbound.optString("type") != "selector" ||
++                        outbound.optString("tag") != "select"
++                    ) {
++                        continue
++                    }
++                    val selected = outbound.optString("default").trim()
++                    if (selected.isNotEmpty()) {
++                        if (selected == "lowest") return@runCatching "Auto"
++                        return@runCatching root.optJSONObject(
++                            NetworkServerProfile.TILE_LABELS_CONFIG_KEY,
++                        )?.optString(selected)?.takeIf(String::isNotBlank)
++                            ?: root.optJSONObject(NetworkServerProfile.LABELS_CONFIG_KEY)
++                                ?.optString(selected)?.takeIf(String::isNotBlank)
++                            ?: selected
++                    }
++                }
++                null
++            }.getOrNull()
++        }
++    }
++}
+diff --git a/android/app/src/main/kotlin/com/etonify/meow_client/EtonifyWidgetToggleActivity.kt b/android/app/src/main/kotlin/com/etonify/meow_client/EtonifyWidgetToggleActivity.kt
+new file mode 100644
+index 0000000..63865ac
+--- /dev/null
++++ b/android/app/src/main/kotlin/com/etonify/meow_client/EtonifyWidgetToggleActivity.kt
+@@ -0,0 +1,27 @@
++package com.etonify.meow_client
++
++import android.os.Bundle
++import androidx.activity.ComponentActivity
++import com.etonify.meow_client.singbox.SingboxController
++
++/**
++ * Translucent trampoline launched by the home-screen widget's PendingIntent.
++ * Runs the same toggle as the Quick Settings tile and finishes immediately,
++ * so tapping the widget does not open the Flutter UI (except the system VPN
++ * consent dialog on the very first start, and when there is no config yet).
++ */
++class EtonifyWidgetToggleActivity : ComponentActivity() {
++
++    override fun onCreate(savedInstanceState: Bundle?) {
++        super.onCreate(savedInstanceState)
++        if (savedInstanceState != null) {
++            finish()
++            return
++        }
++        runCatching { EtonifyToggle.toggle(this) }
++            .onFailure { error ->
++                SingboxController.log("error", "widget toggle failed: ${error.message}")
++            }
++        finish()
++    }
++}
+diff --git a/android/app/src/main/kotlin/com/etonify/meow_client/MeowQuickSettingsTileService.kt b/android/app/src/main/kotlin/com/etonify/meow_client/MeowQuickSettingsTileService.kt
+index 0a0e0b9..24fb4c3 100644
+--- a/android/app/src/main/kotlin/com/etonify/meow_client/MeowQuickSettingsTileService.kt
++++ b/android/app/src/main/kotlin/com/etonify/meow_client/MeowQuickSettingsTileService.kt
+@@ -65,7 +65,11 @@ class MeowQuickSettingsTileService : TileService() {
+         private var stoppingGeneration: Long? = null
+ 
+         fun requestRefresh(context: Context) {
+-            Handler(context.mainLooper).post { refresh.request() }
++            val app = context.applicationContext
++            Handler(context.mainLooper).post {
++                refresh.request()
++                EtonifyWidgetProvider.updateAll(app)
++            }
+         }
+ 
+         internal fun enqueueStart(context: Context, mode: String) {
+diff --git a/android/app/src/main/res/drawable/ic_meow_status_off.xml b/android/app/src/main/res/drawable/ic_meow_status_off.xml
+new file mode 100644
+index 0000000..2694c57
+--- /dev/null
++++ b/android/app/src/main/res/drawable/ic_meow_status_off.xml
+@@ -0,0 +1,10 @@
++<?xml version="1.0" encoding="utf-8"?>
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:fillColor="#80868B"
++        android:pathData="M12,22C17.5228,22 22,17.5228 22,12C22,11.5373 21.3065,11.4608 21.0672,11.8568C19.9289,13.7406 17.8615,15 15.5,15C11.9101,15 9,12.0899 9,8.5C9,6.1385 10.2594,4.0711 12.1432,2.9328C12.5392,2.6935 12.4627,2 12,2C6.4772,2 2,6.4772 2,12C2,17.5228 6.4772,22 12,22Z" />
++</vector>
+diff --git a/android/app/src/main/res/drawable/ic_meow_status_on.xml b/android/app/src/main/res/drawable/ic_meow_status_on.xml
+new file mode 100644
+index 0000000..93dbeba
+--- /dev/null
++++ b/android/app/src/main/res/drawable/ic_meow_status_on.xml
+@@ -0,0 +1,10 @@
++<?xml version="1.0" encoding="utf-8"?>
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:fillColor="#1A73E8"
++        android:pathData="M12,22C17.5228,22 22,17.5228 22,12C22,11.5373 21.3065,11.4608 21.0672,11.8568C19.9289,13.7406 17.8615,15 15.5,15C11.9101,15 9,12.0899 9,8.5C9,6.1385 10.2594,4.0711 12.1432,2.9328C12.5392,2.6935 12.4627,2 12,2C6.4772,2 2,6.4772 2,12C2,17.5228 6.4772,22 12,22Z" />
++</vector>
+diff --git a/android/app/src/main/res/drawable/widget_etonify_bg.xml b/android/app/src/main/res/drawable/widget_etonify_bg.xml
+new file mode 100644
+index 0000000..5899f40
+--- /dev/null
++++ b/android/app/src/main/res/drawable/widget_etonify_bg.xml
+@@ -0,0 +1,9 @@
++<?xml version="1.0" encoding="utf-8"?>
++<shape xmlns:android="http://schemas.android.com/apk/res/android"
++    android:shape="rectangle">
++    <corners android:radius="24dp" />
++    <solid android:color="#F1F3F4" />
++    <stroke
++        android:width="1dp"
++        android:color="#DADCE0" />
++</shape>
+diff --git a/android/app/src/main/res/layout/widget_etonify.xml b/android/app/src/main/res/layout/widget_etonify.xml
+new file mode 100644
+index 0000000..d2924cf
+--- /dev/null
++++ b/android/app/src/main/res/layout/widget_etonify.xml
+@@ -0,0 +1,37 @@
++<?xml version="1.0" encoding="utf-8"?>
++<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
++    android:id="@+id/widget_root"
++    android:layout_width="match_parent"
++    android:layout_height="match_parent"
++    android:background="@drawable/widget_etonify_bg"
++    android:gravity="center"
++    android:orientation="vertical"
++    android:padding="8dp">
++
++    <ImageView
++        android:id="@+id/widget_icon"
++        android:layout_width="32dp"
++        android:layout_height="32dp"
++        android:contentDescription="Etonify"
++        android:src="@drawable/ic_meow_status_off" />
++
++    <TextView
++        android:id="@+id/widget_label"
++        android:layout_width="wrap_content"
++        android:layout_height="wrap_content"
++        android:layout_marginTop="4dp"
++        android:ellipsize="end"
++        android:maxLines="1"
++        android:text="Etonify"
++        android:textColor="#3C4043"
++        android:textSize="14sp"
++        android:textStyle="bold" />
++
++    <TextView
++        android:id="@+id/widget_state"
++        android:layout_width="wrap_content"
++        android:layout_height="wrap_content"
++        android:maxLines="1"
++        android:textColor="#80868B"
++        android:textSize="12sp" />
++</LinearLayout>
+diff --git a/android/app/src/main/res/values-ru/quick_tile.xml b/android/app/src/main/res/values-ru/quick_tile.xml
+index 854a65f..4db797f 100644
+--- a/android/app/src/main/res/values-ru/quick_tile.xml
++++ b/android/app/src/main/res/values-ru/quick_tile.xml
+@@ -4,4 +4,5 @@
+     <string name="quick_tile_starting">Запуск…</string>
+     <string name="quick_tile_stopping">Остановка…</string>
+     <string name="quick_tile_failed">Не удалось запустить Etonify</string>
++    <string name="widget_description">Включение и выключение VPN Etonify одним касанием</string>
+ </resources>
+diff --git a/android/app/src/main/res/values/quick_tile.xml b/android/app/src/main/res/values/quick_tile.xml
+index 3e19393..3f2e92c 100644
+--- a/android/app/src/main/res/values/quick_tile.xml
++++ b/android/app/src/main/res/values/quick_tile.xml
+@@ -4,4 +4,5 @@
+     <string name="quick_tile_starting">Starting…</string>
+     <string name="quick_tile_stopping">Stopping…</string>
+     <string name="quick_tile_failed">Could not start Etonify</string>
++    <string name="widget_description">Etonify VPN on/off with one tap</string>
+ </resources>
+diff --git a/android/app/src/main/res/xml/etonify_widget_info.xml b/android/app/src/main/res/xml/etonify_widget_info.xml
+new file mode 100644
+index 0000000..2f43e9f
+--- /dev/null
++++ b/android/app/src/main/res/xml/etonify_widget_info.xml
+@@ -0,0 +1,13 @@
++<?xml version="1.0" encoding="utf-8"?>
++<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
++    android:description="@string/widget_description"
++    android:initialLayout="@layout/widget_etonify"
++    android:minHeight="110dp"
++    android:minResizeHeight="48dp"
++    android:minResizeWidth="48dp"
++    android:minWidth="110dp"
++    android:previewLayout="@layout/widget_etonify"
++    android:targetCellHeight="2"
++    android:targetCellWidth="2"
++    android:updatePeriodMillis="0"
++    android:widgetCategory="home_screen" />
