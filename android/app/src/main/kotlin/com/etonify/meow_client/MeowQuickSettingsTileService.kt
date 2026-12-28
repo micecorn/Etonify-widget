@@ -61,7 +61,7 @@ class MeowQuickSettingsTileService : TileService() {
                 Log.w("MeowQuickTile", "Tile refresh unavailable", error)
             }
         }
-        private var queuedStart: Long? = null
+        internal var queuedStart: Long? = null
         private var stoppingGeneration: Long? = null
 
         fun requestRefresh(context: Context) {
