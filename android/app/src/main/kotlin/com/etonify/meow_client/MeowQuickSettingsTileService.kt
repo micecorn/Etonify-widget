@@ -65,7 +65,11 @@ class MeowQuickSettingsTileService : TileService() {
         private var stoppingGeneration: Long? = null
 
         fun requestRefresh(context: Context) {
-            Handler(context.mainLooper).post { refresh.request() }
+            val app = context.applicationContext
+            Handler(context.mainLooper).post {
+                refresh.request()
+                EtonifyWidgetProvider.updateAll(app)
+            }
         }
 
         internal fun enqueueStart(context: Context, mode: String) {
